@@ -87,14 +87,14 @@ func TestFileAndFolderUsageIncludeNeverReadInventory(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(table.Rows) != 3 || table.Rows[0][0] != "/docs/sub/unused.md" || table.Rows[1][0] != "/docs/read.md" || table.Rows[1][4] != float64(2000) || table.Rows[1][5] != .5 || table.Rows[2][0] != "/docs/sub/hit.md" {
+	if len(table.Rows) != 3 || table.Rows[0][0] != "/docs/sub/hit.md" || table.Rows[0][1].(*time.Time) != nil || table.Rows[1][0] != "/docs/sub/unused.md" || table.Rows[2][0] != "/docs/read.md" || table.Rows[2][4] != float64(2000) || table.Rows[2][5] != .5 {
 		t.Fatalf("file usage rows = %#v", table.Rows)
 	}
 	folders, err := builtin("least-used-folders")(context.Background(), log, facts, Params{Extra: map[string]string{"path": "/docs", "depth": "1"}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(folders.Rows) != 2 || folders.Rows[0][0] != "/docs" || folders.Rows[0][2] != 3 || folders.Rows[0][3] != 1 || folders.Rows[1][0] != "/docs/sub" || folders.Rows[1][2] != 2 || folders.Rows[1][3] != 1 {
+	if len(folders.Rows) != 2 || folders.Rows[0][0] != "/docs/sub" || folders.Rows[0][2] != 2 || folders.Rows[0][3] != 2 || folders.Rows[1][0] != "/docs" || folders.Rows[1][2] != 3 || folders.Rows[1][3] != 2 {
 		t.Fatalf("folder usage rows = %#v", folders.Rows)
 	}
 }
@@ -200,7 +200,7 @@ func TestFileUsageRankingsDoNotAllocateLineCoverage(t *testing.T) {
 				t.Fatal(err)
 			}
 			if name == "least-used-folders" {
-				if len(table.Rows) != 1 || table.Rows[0][2] != 3500 || table.Rows[0][3] != 3498 {
+				if len(table.Rows) != 1 || table.Rows[0][2] != 3500 || table.Rows[0][3] != 3499 {
 					t.Fatalf("folder rows = %#v", table.Rows)
 				}
 				return
@@ -208,9 +208,9 @@ func TestFileUsageRankingsDoNotAllocateLineCoverage(t *testing.T) {
 			if table.Total != 3500 || len(table.Rows) != 3500 {
 				t.Fatalf("got %d rows, total %d", len(table.Rows), table.Total)
 			}
-			index := 3498
+			index := 3499
 			if name == "most-used-files" {
-				index = 1
+				index = 0
 			}
 			row := table.Rows[index]
 			if row[0] != "/docs/0000.md" || row[2] != 1 || row[4] != float64(2000) || row[5] != .5 {
@@ -332,6 +332,61 @@ func TestFileUsageRankingsPreserveBudgetErrorsAcrossCachedMerges(t *testing.T) {
 	}
 }
 
+func TestLineUsageSeparatesHitsAndReturnsCompletePositionMap(t *testing.T) {
+	facts := NewContentFacts(testFS{"/docs/a.md": []byte("one\ntwo\nthree\nfour\nfive\n")})
+	current, err := facts.Stat(t.Context(), "/docs/a.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 10, 14, 0, 0, 0, 0, time.UTC)
+	events := summarySource{
+		{Type: "doc.scalars", Time: now, Fields: map[string]any{"path": current.Path, "content_hash": current.ContentHash, "after": map[string]any{"lines": 5}}},
+		{Type: "doc.hit", Time: now.Add(time.Minute), Fields: map[string]any{"path": current.Path, "content_hash": current.ContentHash, "unit": ContentUnit{Lines: &LineRange{Start: 2, End: 3}}}},
+	}
+	for _, name := range []string{"least-used-lines", "most-used-lines"} {
+		for _, limit := range []int{0, 1, 100} {
+			p := Params{Limit: limit, Extra: map[string]string{"path": current.Path, "order": "position"}}
+			table, err := builtin(name)(t.Context(), events, facts, p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := Table{Columns: []string{"path", "start", "end", "last_read_at", "reads", "hits"}, Total: 3, Rows: [][]any{
+				{current.Path, 1, 1, (*time.Time)(nil), 0, 0},
+				{current.Path, 2, 3, (*time.Time)(nil), 0, 1},
+				{current.Path, 4, 5, (*time.Time)(nil), 0, 0},
+			}}
+			assertUsageJSON(t, table, want)
+		}
+	}
+	usage, err := FileUsage(t.Context(), events, facts, "/docs", EventFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(usage) != 1 || usage[0].Reads != 0 || usage[0].Hits != 1 || usage[0].LastReadAt != nil {
+		t.Fatalf("grep-only file usage = %+v", usage)
+	}
+	assertUsageJSON(t, usage[0].ColdUnits, []ContentUnit{{Lines: &LineRange{Start: 1, End: 5}}})
+
+	// A later hit of the same range must not update its last read time.
+	events = append(events,
+		Event{Type: "doc.read", Time: now, Fields: map[string]any{"path": current.Path, "content_hash": current.ContentHash, "unit": ContentUnit{Lines: &LineRange{Start: 2, End: 3}}}},
+		Event{Type: "doc.hit", Time: now.Add(2 * time.Minute), Fields: map[string]any{"path": current.Path, "content_hash": current.ContentHash, "unit": ContentUnit{Lines: &LineRange{Start: 2, End: 3}}}},
+	)
+	table, err := builtin("most-used-lines")(t.Context(), events, facts, Params{Extra: map[string]string{"path": current.Path}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertUsageJSON(t, table.Rows[0], []any{current.Path, 2, 3, &now, 1, 2})
+	usage, err = FileUsage(t.Context(), events, facts, "/docs", EventFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usage[0].LastReadAt == nil || !usage[0].LastReadAt.Equal(now) {
+		t.Fatalf("last read changed by hit: %+v", usage[0])
+	}
+	assertUsageJSON(t, usage[0].ColdUnits, []ContentUnit{{Lines: &LineRange{Start: 1, End: 1}}, {Lines: &LineRange{Start: 4, End: 5}}})
+}
+
 func TestLeastUsedLinesIgnoresStaleContentHashes(t *testing.T) {
 	facts := NewContentFacts(testFS{"/docs/a.md": []byte("one\ntwo\nthree\nfour\nfive\n")})
 	current, err := facts.Stat(context.Background(), "/docs/a.md")
@@ -353,7 +408,7 @@ func TestLeastUsedLinesIgnoresStaleContentHashes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(table.Rows) != 3 || table.Rows[0][1] != 1 || table.Rows[0][2] != 1 || table.Rows[0][4] != 0 || table.Rows[1][1] != 4 || table.Rows[1][2] != 5 || table.Rows[1][4] != 0 || table.Rows[2][1] != 2 || table.Rows[2][2] != 3 || table.Rows[2][4] != 2 {
+	if len(table.Rows) != 3 || table.Rows[0][1] != 1 || table.Rows[0][2] != 1 || table.Rows[0][4] != 0 || table.Rows[1][1] != 4 || table.Rows[1][2] != 5 || table.Rows[1][4] != 0 || table.Rows[2][1] != 2 || table.Rows[2][2] != 3 || table.Rows[2][4] != 1 || table.Rows[2][5] != 1 {
 		t.Fatalf("line usage rows = %#v", table.Rows)
 	}
 	if last, ok := table.Rows[2][3].(*time.Time); !ok || !last.Equal(now) {
@@ -395,7 +450,7 @@ func TestMostUsedLinesSortsCurrentRevisionByReadCount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	wantColumns := []string{"path", "start", "end", "last_read_at", "reads"}
+	wantColumns := []string{"path", "start", "end", "last_read_at", "reads", "hits"}
 	if len(table.Columns) != len(wantColumns) {
 		t.Fatalf("columns = %#v", table.Columns)
 	}
@@ -404,7 +459,7 @@ func TestMostUsedLinesSortsCurrentRevisionByReadCount(t *testing.T) {
 			t.Fatalf("columns = %#v", table.Columns)
 		}
 	}
-	if len(table.Rows) != 4 || table.Rows[0][1] != 2 || table.Rows[0][4] != 3 || table.Rows[1][1] != 4 || table.Rows[1][4] != 2 || table.Rows[2][1] != 3 || table.Rows[2][4] != 1 || table.Rows[3][1] != 1 || table.Rows[3][4] != 0 {
+	if len(table.Rows) != 4 || table.Rows[0][1] != 2 || table.Rows[0][4] != 2 || table.Rows[0][5] != 1 || table.Rows[1][1] != 3 || table.Rows[1][4] != 1 || table.Rows[2][1] != 1 || table.Rows[2][4] != 0 || table.Rows[3][1] != 4 || table.Rows[3][4] != 0 || table.Rows[3][5] != 2 {
 		t.Fatalf("most-used line rows = %#v", table.Rows)
 	}
 }
@@ -425,6 +480,7 @@ func TestCurrentRevisionLineUsageProperties(t *testing.T) {
 		// FileUsage uses recorded scalar observations for line coverage.
 		events := summarySource{{Type: "doc.scalars", Time: start, Fields: map[string]any{"path": "/docs/a.md", "content_hash": current.ContentHash, "after": map[string]any{"lines": float64(lineCount)}}}}
 		counts := make([]int, lineCount)
+		hits := make([]int, lineCount)
 		lastRead := make([]time.Time, lineCount)
 		for i := range hegel.Draw(t, hegel.Integers(0, 50)) {
 			first := hegel.Draw(t, hegel.Integers(1, lineCount+3))
@@ -448,15 +504,25 @@ func TestCurrentRevisionLineUsageProperties(t *testing.T) {
 			// A per-line oracle, independent of range coalescing and partials.
 			for line := 1; line <= lineCount; line++ {
 				if !stale && !otherFile && (whole || first <= line && line <= last) {
-					counts[line-1]++
-					if at.After(lastRead[line-1]) {
-						lastRead[line-1] = at
+					if eventType == "doc.hit" {
+						hits[line-1]++
+					} else {
+						counts[line-1]++
+						if at.After(lastRead[line-1]) {
+							lastRead[line-1] = at
+						}
 					}
 				}
 			}
 		}
 		for _, name := range []string{"least-used-lines", "most-used-lines"} {
-			table, err := builtin(name)(ctx, events, facts, Params{Extra: map[string]string{"path": "/docs/a.md"}})
+			p := Params{Extra: map[string]string{"path": "/docs/a.md"}}
+			position := hegel.Draw(t, hegel.Booleans())
+			if position {
+				p.Extra["order"] = "position"
+				p.Limit = hegel.Draw(t, hegel.Integers(1, 5))
+			}
+			table, err := builtin(name)(ctx, events, facts, p)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -464,18 +530,23 @@ func TestCurrentRevisionLineUsageProperties(t *testing.T) {
 				t.Fatalf("%s total=%d rows=%d", name, table.Total, len(table.Rows))
 			}
 			seen := make([]bool, lineCount)
+			nextStart := 1
 			for _, row := range table.Rows {
 				first, last := row[1].(int), row[2].(int)
 				if row[0] != "/docs/a.md" || first < 1 || last > lineCount || first > last {
 					t.Fatalf("%s invalid range: %v", name, row)
 				}
+				if position && first != nextStart {
+					t.Fatalf("%s position map: start=%d want=%d", name, first, nextStart)
+				}
+				nextStart = last + 1
 				at := time.Time{}
 				if recorded, _ := row[3].(*time.Time); recorded != nil {
 					at = *recorded
 				}
 				for line := first; line <= last; line++ {
-					if seen[line-1] || row[4] != counts[line-1] || !at.Equal(lastRead[line-1]) {
-						t.Fatalf("%s line %d: row=%v want count=%d last=%v seen=%v events=%+v", name, line, row, counts[line-1], lastRead[line-1], seen[line-1], events)
+					if seen[line-1] || row[4] != counts[line-1] || row[5] != hits[line-1] || !at.Equal(lastRead[line-1]) {
+						t.Fatalf("%s line %d: row=%v want reads=%d hits=%d last=%v seen=%v events=%+v", name, line, row, counts[line-1], hits[line-1], lastRead[line-1], seen[line-1], events)
 					}
 					seen[line-1] = true
 				}

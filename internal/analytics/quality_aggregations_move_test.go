@@ -95,7 +95,7 @@ func TestFileUsageMovesFollowIdentityAndExactCoverage(t *testing.T) {
 	}{
 		{"/docs/a.md", "reuse-a", 1, 0, 12, 1000, [][2]int{{1, 1}, {3, 3}}},
 		{"/docs/b.md", "reuse-b", 1, 0, 14, 500, [][2]int{{2, 2}}},
-		{"/docs/sub/c.md", "h", 3, 1, 9, 2000, [][2]int{{2, 2}, {4, 4}}},
+		{"/docs/sub/c.md", "h", 3, 1, 8, 2000, [][2]int{{2, 2}, {4, 5}}},
 	} {
 		got := usage[i]
 		if got.Path != want.path || got.ContentHash != want.hash || got.Reads != want.reads || got.Hits != want.hits || got.LastReadAt == nil || !got.LastReadAt.Equal(events[want.last].Time) || got.Scalars["tokens"] != want.tokens {

@@ -303,12 +303,10 @@ func (f *fileUsagePartial) Add(e Event) {
 		return
 	}
 	switch e.Type {
-	case "doc.read", "doc.hit":
-		if e.Type == "doc.read" {
-			file.Reads++
-		} else {
-			file.Hits++
-		}
+	case "doc.hit":
+		file.Hits++
+	case "doc.read":
+		file.Reads++
 		hash := fieldString(e, "content_hash")
 		if file.LastRead == nil || e.Time.After(*file.LastRead) {
 			last := e.Time
@@ -660,19 +658,20 @@ var leastUsedFolders = Incremental{Types: fileUsageTypes, New: newPrefixFileUsag
 // groups. A byte-size limit alone cannot bound newline-heavy files adequately.
 const maxLineUsageLines = 100_000
 
-// lineReads counts reads of one range of one content hash.
+// lineReads counts reads and hits of one range of one content hash.
 type lineReads struct {
 	Hash   string    `json:"hash"`
 	Start  int       `json:"start"`
 	End    int       `json:"end"`
 	Ranged bool      `json:"ranged,omitempty"`
 	Count  int       `json:"count"`
+	Hits   int       `json:"hits"`
 	Last   time.Time `json:"last"`
 }
 
-// lineReadsPartial counts reads of one file by content hash and range, so
-// repeated reads of the same range are kept once. Only reads of the current
-// content hash count, which is decided when the table is built.
+// lineReadsPartial counts reads and hits of one file by content hash and range,
+// so repeated observations of the same range are kept once. Only observations
+// of the current content hash count, decided when the table is built.
 type lineReadsPartial struct {
 	path   string
 	Ranges map[string]*lineReads `json:"ranges"`
@@ -686,20 +685,27 @@ func (l *lineReadsPartial) add(read lineReads) {
 		return
 	}
 	current.Count += read.Count
+	current.Hits += read.Hits
 	if read.Last.After(current.Last) {
 		current.Last = read.Last
 	}
 }
 
 func (l *lineReadsPartial) Add(e Event) {
-	if vfs.CleanPath(fieldString(e, "path")) != l.path {
+	if (e.Type != "doc.read" && e.Type != "doc.hit") || vfs.CleanPath(fieldString(e, "path")) != l.path {
 		return
 	}
 	start, end, ranged := eventLineRange(e)
 	if !ranged {
 		start, end = 0, 0
 	}
-	l.add(lineReads{Hash: fieldString(e, "content_hash"), Start: start, End: end, Ranged: ranged, Count: 1, Last: e.Time})
+	read := lineReads{Hash: fieldString(e, "content_hash"), Start: start, End: end, Ranged: ranged}
+	if e.Type == "doc.read" {
+		read.Count, read.Last = 1, e.Time
+	} else {
+		read.Hits = 1
+	}
+	l.add(read)
 }
 
 func (l *lineReadsPartial) Merge(later Partial) {
@@ -745,6 +751,7 @@ func usedLines(most bool) Incremental {
 			lineCount := int(current.Scalars["lines"])
 			type lineUsage struct {
 				reads int
+				hits  int
 				last  *time.Time
 			}
 			lines := make([]lineUsage, lineCount)
@@ -764,7 +771,8 @@ func usedLines(most bool) Incremental {
 				}
 				for i := start; i <= end; i++ {
 					lines[i-1].reads += read.Count
-					if lines[i-1].last == nil || read.Last.After(*lines[i-1].last) {
+					lines[i-1].hits += read.Hits
+					if read.Count > 0 && (lines[i-1].last == nil || read.Last.After(*lines[i-1].last)) {
 						last := read.Last
 						lines[i-1].last = &last
 					}
@@ -776,8 +784,14 @@ func usedLines(most bool) Incremental {
 				for end+1 < len(lines) && sameLineUsage(lines[start], lines[end+1]) {
 					end++
 				}
-				rows = append(rows, []any{filePath, start + 1, end + 1, lines[start].last, lines[start].reads})
+				rows = append(rows, []any{filePath, start + 1, end + 1, lines[start].last, lines[start].reads, lines[start].hits})
 				start = end + 1
+			}
+			table := Table{Columns: []string{"path", "start", "end", "last_read_at", "reads", "hits"}, Rows: rows, Total: len(rows)}
+			// Position mode is a complete file map, not a ranking. Truncating
+			// it at the caller's limit would silently omit the tail of the file.
+			if p.Extra["order"] == "position" {
+				return table, nil
 			}
 			sort.Slice(rows, func(i, j int) bool {
 				if most && rows[i][4].(int) != rows[j][4].(int) {
@@ -802,7 +816,8 @@ func usedLines(most bool) Incremental {
 				}
 				return left.Before(*right)
 			})
-			return Table{Columns: []string{"path", "start", "end", "last_read_at", "reads"}, Rows: limitRows(rows, p), Total: len(rows)}, nil
+			table.Rows = limitRows(rows, p)
+			return table, nil
 		},
 	}
 }
@@ -880,9 +895,10 @@ func anyFloat(value any) float64 {
 
 func sameLineUsage(left, right struct {
 	reads int
+	hits  int
 	last  *time.Time
 }) bool {
-	if left.reads != right.reads || (left.last == nil) != (right.last == nil) {
+	if left.reads != right.reads || left.hits != right.hits || (left.last == nil) != (right.last == nil) {
 		return false
 	}
 	return left.last == nil || left.last.Equal(*right.last)

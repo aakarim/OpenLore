@@ -25,7 +25,7 @@ func TestSQLiteAnalyticsUpgradeInvalidatesOnlyDerivedViewsOnce(t *testing.T) {
 	}
 	// Simulate the previous on-disk cache format, without discarding the
 	// retained source events or content facts used to rebuild the views.
-	_, err = store.db.Exec(`PRAGMA user_version=0;
+	_, err = store.db.Exec(`PRAGMA user_version=1;
 INSERT INTO dashboard_days VALUES('usage:scope',1,'{}',0);
 INSERT INTO dashboard_views VALUES('scope','{}',1,'');
 INSERT INTO materializations VALUES('key','size-over-time','{}');
