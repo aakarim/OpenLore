@@ -280,6 +280,12 @@ func queryParams(r *http.Request) analytics.Params {
 			p.Extra[k] = v[0]
 		}
 	}
+	// A positional line map covers the whole file. Normalize the limit here
+	// so neither HTTP pagination nor its HTML controls can truncate the map.
+	name := r.PathValue("name")
+	if p.Extra["order"] == "position" && (name == "least-used-lines" || name == "most-used-lines") {
+		p.Limit = 0
+	}
 	return p
 }
 

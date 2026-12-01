@@ -808,6 +808,55 @@ func TestAnalyticsAggregationPaginatesAfterMaterialization(t *testing.T) {
 	}
 }
 
+func TestAnalyticsPositionMapsBypassHTTPPagination(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "map.md"), []byte("one\ntwo\nthree\nfour\nfive\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	service, err := analytics.New(config.AnalyticsConfig{
+		Dir: filepath.Join(t.TempDir(), "analytics"), Log: config.AnalyticsLogConfig{Compress: "none"},
+		Aggregations: config.AnalyticsAggregationConfig{Store: "file"},
+	}, analytics.Deps{FS: NewDirFS(root, config.FilesConfig{})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := service.Facts().Stat(t.Context(), "/map.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	service.Start(t.Context())
+	service.Record(t.Context(), analytics.Event{Type: "doc.hit", Fields: map[string]any{"path": current.Path, "content_hash": current.ContentHash, "unit": analytics.ContentUnit{Lines: &analytics.LineRange{Start: 2, End: 3}}}})
+	if err := service.Close(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	plugin := &analyticsPlugin{service: service}
+	for _, name := range []string{"least-used-lines", "most-used-lines"} {
+		for _, page := range []string{"1", "2"} {
+			query := "?path=/map.md&order=position&limit=1&page=" + page + "&fresh=true"
+			request := httptest.NewRequest("GET", "/analytics/aggregations/"+name+query, nil)
+			request.SetPathValue("name", name)
+			recorder := httptest.NewRecorder()
+			plugin.aggregation(recorder, request)
+			var got analytics.Materialized
+			if err := json.Unmarshal(recorder.Body.Bytes(), &got); err != nil {
+				t.Fatalf("response %d: %v\n%s", recorder.Code, err, recorder.Body.String())
+			}
+			want := [][]any{{"/map.md", float64(1), float64(1), nil, float64(0), float64(0)}, {"/map.md", float64(2), float64(3), nil, float64(0), float64(1)}, {"/map.md", float64(4), float64(5), nil, float64(0), float64(0)}}
+			if recorder.Code != http.StatusOK || !reflect.DeepEqual(got.Table.Rows, want) {
+				t.Fatalf("%s page %s: response=%d rows=%v want=%v", name, page, recorder.Code, got.Table.Rows, want)
+			}
+			request = httptest.NewRequest("GET", "/analytics/"+name+query, nil)
+			request.SetPathValue("name", name)
+			recorder = httptest.NewRecorder()
+			plugin.dashboard(recorder, request)
+			body := recorder.Body.String()
+			if strings.Count(body, "<td>/map.md</td>") != 3 || strings.Contains(body, `aria-label="Table pages"`) {
+				t.Fatalf("%s page %s: HTML must show all ranges without pagination: %s", name, page, body)
+			}
+		}
+	}
+}
+
 func TestAnalyticsAggregationLargePageReturnsEmpty(t *testing.T) {
 	service, err := analytics.New(config.AnalyticsConfig{Dir: filepath.Join(t.TempDir(), "analytics"), Log: config.AnalyticsLogConfig{Compress: "none"}}, analytics.Deps{})
 	if err != nil {

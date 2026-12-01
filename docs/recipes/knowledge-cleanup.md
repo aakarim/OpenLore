@@ -149,7 +149,7 @@ find /agent/zeb -name '*.md' | xargs md5sum | sort | awk '{print $1}' | uniq -d
 
 Each line is a hash that appears more than once. List the paths behind one with `find /agent/zeb -name '*.md' | xargs md5sum | grep <hash>`, and pair it with the `least-used-files` output to see which copy is the one agents actually read. Case-only duplicates (`Reports/` beside `reports/`) show in `least-used-folders` as two rows with similar names.
 
-Cold sections inside a file that is read often. `least-used-lines` prints one row per line range with its last read and read count; a null last read is a range no read has covered.
+Cold sections inside a file that is read often. `least-used-lines` prints `path, start, end, last_read_at, reads, hits`, with one row per range of equal usage. Search hits are counted separately: they do not update `last_read_at` or read coverage. A null last read is a range no read has covered, even if it has matched a search. Add `--param order=position` to either `least-used-lines` or `most-used-lines` for a complete map in file order; this mode ignores `--limit` so no lines are omitted. Without it, least/most ranking and row limits still apply.
 
 ```shell
 analytics show least-used-lines --param path=/runbooks/gateway-oom-session-overflow.md --json | jq -r '.table.rows[] | select(.[3] == null) | [.[1], .[2]] | map(tostring) | join("-")'
@@ -194,8 +194,8 @@ over / with --limit 0 or a custom --since.
 
 3. Files. For each folder in scope run `analytics show least-used-files
    --param path=<folder> --limit 0 --json`. Split the rows into:
-   never read (last_read_at null), grep-only (last_read_at set, reads 0),
-   and read. For every never-read and grep-only file, run `stat` and record
+   never used (reads 0, hits 0), grep-only (reads 0, hits > 0),
+   and read. For every never-used and grep-only file, run `stat` and record
    the Modify time and Size. Run `analytics show tree-size --param
    path=<folder> --param depth=0 --json` for bytes and tokens per file, and
    sum them per subfolder with awk.
