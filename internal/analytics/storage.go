@@ -783,13 +783,15 @@ DELETE FROM materializations; PRAGMA user_version=2;`)
 func paramsKey(name string, p Params) string {
 	// Absolute endpoints make a periodic moving window unique forever. Key the
 	// cache by its stable shape instead: whole-second duration, limit and Extra
-	// (encoding/json sorts string map keys).
+	// (encoding/json sorts string map keys). Version the materialization so
+	// file-backed stores also stop serving pre-read/hit-separation results.
 	duration := p.Until.Sub(p.Since).Round(time.Second)
 	stable := struct {
+		Version  int               `json:"version"`
 		Duration int64             `json:"duration_seconds"`
 		Limit    int               `json:"limit"`
 		Extra    map[string]string `json:"extra,omitempty"`
-	}{int64(duration / time.Second), p.Limit, p.Extra}
+	}{2, int64(duration / time.Second), p.Limit, p.Extra}
 	b, _ := json.Marshal(stable)
 	var sum uint64 = 1469598103934665603
 	for _, v := range b {

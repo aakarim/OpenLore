@@ -8,6 +8,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -16,6 +18,42 @@ import (
 	"github.com/aakarim/go-openlore/internal/config"
 	"github.com/klauspost/compress/zstd"
 )
+
+func TestFileAnalyticsUpgradeRecomputesLegacyMaterialization(t *testing.T) {
+	dir := t.TempDir()
+	// This filename and five-column result were written by the unversioned
+	// store for Params{Extra: {"path": "/docs/a.md"}}.
+	legacy := `{"status":"ok","table":{"columns":["path","start","end","last_read_at","reads"],"rows":[["/docs/a.md",1,2,"2026-10-14T00:00:00Z",1]],"total":1}}`
+	if err := os.WriteFile(filepath.Join(dir, "least-used-lines-804add92bb4adf0e.json"), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	facts := NewContentFacts(testFS{"/docs/a.md": []byte("one\ntwo\n")})
+	current, err := facts.Stat(t.Context(), "/docs/a.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	events := summarySource{{Type: "doc.hit", Time: time.Date(2026, 10, 14, 0, 0, 0, 0, time.UTC), Fields: map[string]any{"path": current.Path, "content_hash": current.ContentHash}}}
+	want := Table{Columns: []string{"path", "start", "end", "last_read_at", "reads", "hits"}, Rows: [][]any{{current.Path, 1, 2, (*time.Time)(nil), 0, 1}}, Total: 1}
+	for range 2 {
+		store, err := OpenFileAggregationStore(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		registry := NewRegistry(store, func() []string { return []string{"doc.read", "doc.hit"} })
+		registry.Bind(events, facts)
+		if err := registry.RegisterAll(BuiltinAggregations()); err != nil {
+			t.Fatal(err)
+		}
+		got, err := registry.Run(t.Context(), "least-used-lines", Params{Extra: map[string]string{"path": current.Path}}, RunOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		assertUsageJSON(t, got.Table, want)
+		if err := store.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
 
 func TestSQLiteAnalyticsUpgradeInvalidatesOnlyDerivedViewsOnce(t *testing.T) {
 	path := t.TempDir() + "/analytics.db"
